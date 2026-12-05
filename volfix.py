@@ -101,9 +101,20 @@ def author_sort(a):
     return p[-1] + ", " + " ".join(p[:-1]) if len(p) > 1 else a
 
 
-def run(*args):
-    return subprocess.run(["calibredb", *args, "--with-library", LIBRARY],
-                          capture_output=True, text=True, check=True).stdout
+def run(*args, check=True):
+    """calibredb wrapper. With check=False, returns None instead of raising
+    so a caller can degrade gracefully rather than kill the whole run."""
+    r = subprocess.run(["calibredb", *args, "--with-library", LIBRARY],
+                       capture_output=True, text=True)
+    if r.returncode:
+        if check:
+            raise subprocess.CalledProcessError(
+                r.returncode, r.args, output=r.stdout, stderr=r.stderr)
+        msg = (r.stderr or r.stdout).strip().splitlines()
+        print("  !! calibredb %s: %s"
+              % (args[0] if args else "?", msg[0] if msg else "failed"))
+        return None
+    return r.stdout
 
 
 def parse_range(argv):
@@ -193,9 +204,22 @@ def main():
 
     # Only touch records whose sort fields are actually WRONG. Rewriting all
     # of them costs one subprocess per book - on a full library that is hours.
-    rows = json.loads(run("list", "--fields",
-                          "id,title,authors,sort,author_sort",
-                          "--limit", "100000", "--for-machine"))
+    #
+    # title_sort is NOT a listable field (calibredb list --help shows the set,
+    # and neither "sort" nor "title_sort" is in it), so it has to come through
+    # a template. author_sort is a real field. If this query fails we skip the
+    # sort refresh rather than abort: the titles above are already written, and
+    # batch.py treats a non-zero exit here as the whole job failing, which
+    # silently costs smartquotes and the series pass.
+    out = run("list", "--fields", "id,title,authors,author_sort,template",
+              "--template", "{title_sort}",
+              "--limit", "100000", "--for-machine", check=False)
+    if out is None:
+        print("Skipping sort-field refresh; titles above were still written.")
+        return
+    rows = json.loads(out)
+    for b in rows:                      # templated title_sort arrives as
+        b["sort"] = b.get("template")   # "template"; keep the old key name
     ids = {b["id"] for b in books}
     todo = []
     for b in rows:
